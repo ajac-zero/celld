@@ -1,0 +1,256 @@
+//! A synchronous allocation loop must stop at the V8 heap limit.
+//!
+//! The near-heap-limit callback raises the limit so V8 does not abort the
+//! process, and JS-side ops observe the latched condemnation. A loop that
+//! never yields reaches neither, so these tests run one in a Durable Object
+//! cell and in a Worker Loader tenant, against a real `celld dev` node.
+//!
+//! The node is a child process that the test watches. If its resident memory
+//! passes `HOST_GUARD_KIB`, or a request outlives `REQUEST_DEADLINE`, the test
+//! kills the tree and fails, so a regression cannot exhaust the host.
+#![cfg(target_os = "linux")]
+// The harness drives a real child process against wall-clock deadlines.
+#![allow(clippy::disallowed_methods)]
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const HEAP_LIMIT_MB: u32 = 64;
+/// V8 may grow to twice the limit before the callback unwinds the loop, plus
+/// the node's own baseline; 1 GiB is far past that and still safe to reach.
+const HOST_GUARD_KIB: u64 = 1024 * 1024;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+
+const WRANGLER: &str = r#"{
+  "name": "heap-limit",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "worker_loaders": [{ "binding": "LOADER" }],
+  "durable_objects": { "bindings": [{ "name": "CELL", "class_name": "Cell" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell"] }]
+}"#;
+
+/// `alloc` retains about `?mb=N` MB of ordinary JS objects in one synchronous
+/// loop; without `mb` the loop never ends. Each chunk is about 2 MiB.
+const ALLOC: &str = r#"
+function alloc(url) {
+  const mb = url.searchParams.get("mb");
+  const keep = [];
+  for (let i = 0; mb === null || i < Number(mb) / 2; i++) {
+    keep.push(Array.from({ length: 1 << 16 }, (_, j) => ({ j })));
+  }
+  return new Response("allocated " + keep.length);
+}
+"#;
+
+const ROUTER: &str = r#"
+const TENANT = `${ALLOC_SOURCE} export default { fetch: (request) => alloc(new URL(request.url)) };`;
+export class Cell {
+  fetch(request) { return alloc(new URL(request.url)); }
+}
+export default {
+  fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/ping") return new Response("pong");
+    if (url.pathname.startsWith("/cell")) {
+      return env.CELL.get(env.CELL.idFromName("a")).fetch(request);
+    }
+    return env.LOADER.get("tenant", () => ({
+      compatibilityDate: "2025-01-01",
+      mainModule: "tenant.js",
+      modules: { "tenant.js": TENANT },
+    })).getEntrypoint().fetch(request);
+  },
+};
+"#;
+
+fn worker_source() -> String {
+    format!(
+        "const ALLOC_SOURCE = {};\n{ALLOC}\n{ROUTER}",
+        serde_json::to_string(ALLOC).unwrap()
+    )
+}
+
+/// Resident memory of `pid` and its descendants: `celld dev` supervises a node
+/// child that holds the isolates.
+fn tree_rss_kib(pid: u32) -> u64 {
+    let mut processes = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // Fields after the parenthesized command: state, ppid, ..., rss.
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let (Ok(id), Ok(ppid), Some(Ok(rss_pages))) = (
+            entry.file_name().to_string_lossy().parse::<u32>(),
+            fields[1].parse::<u32>(),
+            fields.get(21).map(|rss| rss.parse::<u64>()),
+        ) else {
+            continue;
+        };
+        processes.push((id, ppid, rss_pages * 4));
+    }
+    let mut pending = vec![pid];
+    let mut total = 0;
+    while let Some(next) = pending.pop() {
+        for &(id, ppid, kib) in &processes {
+            if id == next {
+                total += kib;
+            }
+            if ppid == next {
+                pending.push(id);
+            }
+        }
+    }
+    total
+}
+
+struct Node {
+    child: Child,
+    port: u16,
+    peak_kib: u64,
+}
+
+impl Node {
+    fn start(project: &Path) -> Node {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let child = Command::new(env!("CARGO_BIN_EXE_celld"))
+            .args(["dev", "--no-watch", "--port", &port.to_string()])
+            .arg(project)
+            .env("CELLD_V8_HEAP_LIMIT_MB", HEAP_LIMIT_MB.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn celld dev");
+        let mut node = Node {
+            child,
+            port,
+            peak_kib: 0,
+        };
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while node.get("/ping", Duration::from_secs(2)).0 != Some(200) {
+            assert!(Instant::now() < deadline, "celld dev did not become ready");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        node
+    }
+
+    /// One request. The status is `None` when the connection fails. Resident
+    /// memory is sampled while the request runs, and the test fails at the
+    /// host guard or the deadline instead of letting the node grow.
+    fn get(&mut self, path: &str, deadline: Duration) -> (Option<u16>, String) {
+        let Ok(mut stream) = TcpStream::connect(("127.0.0.1", self.port)) else {
+            return (None, String::new());
+        };
+        stream
+            .write_all(format!("GET {path} HTTP/1.0\r\nhost: localhost\r\n\r\n").as_bytes())
+            .unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let end = Instant::now() + deadline;
+        let mut response = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => response.extend_from_slice(&buffer[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+            self.peak_kib = self.peak_kib.max(tree_rss_kib(self.child.id()));
+            assert!(
+                self.peak_kib < HOST_GUARD_KIB,
+                "{path}: node reached {} MiB resident; the heap limit did not stop it",
+                self.peak_kib / 1024
+            );
+            assert!(
+                Instant::now() < end,
+                "{path}: no answer within {deadline:?}"
+            );
+        }
+        let text = String::from_utf8_lossy(&response).into_owned();
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|status| status.parse().ok());
+        (status, text)
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let _ = Command::new("pkill")
+            .args(["-KILL", "-P", &self.child.id().to_string()])
+            .status();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("wrangler.jsonc"), WRANGLER).unwrap();
+    std::fs::write(dir.path().join("index.js"), worker_source()).unwrap();
+    dir
+}
+
+/// The loop must fail, not succeed, and the node must keep serving.
+fn assert_stopped_at_limit(path: &str) {
+    let dir = project();
+    let mut node = Node::start(dir.path());
+    let (status, text) = node.get(path, REQUEST_DEADLINE);
+    assert!(
+        status.is_some_and(|status| status >= 500) && !text.contains("allocated"),
+        "{path} finished the allocation instead of failing:\n{text}"
+    );
+    // V8 stops at about twice the limit, then the isolate unwinds.
+    assert!(
+        node.peak_kib < 600 * 1024,
+        "{path}: peak {} MiB resident for a {HEAP_LIMIT_MB} MB limit",
+        node.peak_kib / 1024
+    );
+    assert_eq!(node.get("/ping", Duration::from_secs(10)).0, Some(200));
+}
+
+#[test]
+fn bounded_loop_over_the_limit_fails_in_a_cell() {
+    assert_stopped_at_limit("/cell?mb=600");
+}
+
+#[test]
+fn bounded_loop_over_the_limit_fails_in_a_loaded_worker() {
+    assert_stopped_at_limit("/loader?mb=600");
+}
+
+#[test]
+fn unbounded_loop_fails_in_a_cell() {
+    assert_stopped_at_limit("/cell");
+}
+
+#[test]
+fn unbounded_loop_fails_in_a_loaded_worker() {
+    assert_stopped_at_limit("/loader");
+}
+
+#[test]
+fn loop_under_the_limit_still_succeeds() {
+    let dir = project();
+    let mut node = Node::start(dir.path());
+    for path in ["/cell?mb=8", "/loader?mb=8"] {
+        let (status, text) = node.get(path, REQUEST_DEADLINE);
+        assert_eq!(status, Some(200), "{path}:\n{text}");
+        assert!(text.contains("allocated"), "{path}:\n{text}");
+    }
+}

@@ -2375,6 +2375,10 @@ struct HeapLimitState {
     /// Recovery measures against this one because `near_heap_limit` raises
     /// the current one.
     limit: usize,
+    /// How `near_heap_limit` unwinds a loop that never yields to JS-side
+    /// checks of `excessively_exceeded`.
+    isolate: v8::IsolateHandle,
+    runtime_state: Arc<ActorRuntimeState>,
     last_gc_nudge: Mutex<Option<Instant>>,
     /// An explicit admission refusal cannot use the condemnation flag because
     /// recovery clears that flag at the next turn.
@@ -2858,6 +2862,17 @@ extern "C" fn near_heap_limit(
     // removes this callback before the isolate (and its slots) are destroyed.
     let state = unsafe { &*(data as *const HeapLimitState) };
     state.excessively_exceeded.store(true, Ordering::Relaxed);
+    // A synchronous loop never reaches a JS-side check of the flag, so
+    // unwind it here with the error Cloudflare reports. The reserve below
+    // keeps V8 from aborting the process while the termination propagates.
+    if let Ok(mut termination) = state.runtime_state.termination.try_lock() {
+        termination.get_or_insert_with(|| ExecutionTermination {
+            error: "Worker exceeded memory limit".to_string(),
+            actor_scope: None,
+            context_id: None,
+        });
+    }
+    state.isolate.terminate_execution();
     // V8 fatally aborts the process if a near-limit callback does not extend
     // the limit. This reserve lets JS observe condemnation and unwind.
     //
@@ -5815,13 +5830,6 @@ impl Worker {
         // Dynamic `import()` of builtin specifiers; per-import()-call only.
         isolate.set_host_import_module_dynamically_callback(host_import_module_dynamically);
         let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
-        let heap_limit_state = Arc::new(HeapLimitState {
-            excessively_exceeded: AtomicBool::new(false),
-            limit: original_heap_limit,
-            last_gc_nudge: Mutex::new(None),
-            #[cfg(celld_internal_tests)]
-            forced_admission_refusal: AtomicBool::new(false),
-        });
         let runtime_state = Arc::new(ActorRuntimeState {
             promises: std::sync::Mutex::new(PromiseMap::new()),
             egress: config.egress.clone(),
@@ -5829,6 +5837,15 @@ impl Worker {
             tail_reporting: config.tail_reporting,
             script_name: script_name.to_string(),
             ..Default::default()
+        });
+        let heap_limit_state = Arc::new(HeapLimitState {
+            excessively_exceeded: AtomicBool::new(false),
+            limit: original_heap_limit,
+            isolate: isolate.thread_safe_handle(),
+            runtime_state: runtime_state.clone(),
+            last_gc_nudge: Mutex::new(None),
+            #[cfg(celld_internal_tests)]
+            forced_admission_refusal: AtomicBool::new(false),
         });
         let loader_owner = LoaderOwner::fresh(script_name, config.generation);
         let heap_limit_state_ptr =
