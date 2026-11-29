@@ -2900,13 +2900,16 @@ fn condemn_for_memory(state: &HeapLimitState) {
 ///
 /// Typed arrays and ArrayBuffers keep their bytes outside the V8 heap, so
 /// `near_heap_limit` never sees them: 1000 MB of filled `Uint8Array`s passed a
-/// 64 MB heap limit. `cap` is the heap limit, which with the heap itself
-/// bounds an isolate at about twice the configured limit.
+/// 64 MB heap limit. `cap` is twice the heap limit. A request body held by the
+/// host is copied a few times on its way to `arrayBuffer()`, and every copy is
+/// live at once, so a cap equal to the limit refused a 32 MB body under a 64 MB
+/// limit. This bounds live buffers, not resident memory: a burst can pass it
+/// by up to `EXTERNAL_MEMORY_HARD_FACTOR`, and buffers the host creates itself
+/// are uncounted.
 ///
 /// Passing `cap` does not condemn the isolate, because the count includes
 /// garbage: dead buffers are freed only by a collection, and V8 collects them
-/// later than `cap` can be passed (a loop that allocates and drops 16 MB at a
-/// time reaches about twice a 64 MB cap in between). So crossing `cap` asks the
+/// than a cap this size is reached by a loop that allocates and drops. So crossing `cap` asks the
 /// isolate's own thread, by interrupt, to collect and then re-read the count;
 /// only memory that survives the collection condemns the isolate, through the
 /// same path as the heap limit. An allocation that is larger than `cap`, or
@@ -2933,12 +2936,19 @@ const EXTERNAL_MEMORY_HARD_FACTOR: usize = 4;
 impl ExternalMemory {
     /// Reserve `len` bytes, or condemn the isolate and refuse.
     fn reserve(&self, len: usize) -> bool {
-        let total = self
-            .outstanding
-            .fetch_add(len, Ordering::Relaxed)
-            .saturating_add(len);
-        if len > self.cap || total > self.cap.saturating_mul(EXTERNAL_MEMORY_HARD_FACTOR) {
-            self.outstanding.fetch_sub(len, Ordering::Relaxed);
+        // A length over the cap is refused before it is added, so a request
+        // near `usize::MAX` cannot wrap the count.
+        let total = if len > self.cap {
+            usize::MAX
+        } else {
+            self.outstanding
+                .fetch_add(len, Ordering::Relaxed)
+                .saturating_add(len)
+        };
+        if total > self.cap.saturating_mul(EXTERNAL_MEMORY_HARD_FACTOR) {
+            if len <= self.cap {
+                self.outstanding.fetch_sub(len, Ordering::Relaxed);
+            }
             if let Some(state) = self.owner.get().and_then(Weak::upgrade) {
                 condemn_for_memory(&state);
             }
@@ -5986,7 +5996,7 @@ impl Worker {
         let heap_limit = v8_heap_limit_bytes();
         let external = Arc::new(ExternalMemory {
             outstanding: AtomicUsize::new(0),
-            cap: heap_limit,
+            cap: heap_limit.saturating_mul(2),
             recheck_pending: AtomicBool::new(false),
             owner: OnceLock::new(),
         });
@@ -12867,3 +12877,62 @@ pub fn init_engine_for_tests() {
 
 #[cfg(celld_internal_tests)]
 include!(env!("CELLD_INTERNAL_JS_OBSERVERS"));
+
+#[cfg(test)]
+mod external_memory_tests {
+    use super::*;
+
+    const CAP: usize = 64 * 1024 * 1024;
+
+    /// Run each script in one context; whether it completed, and the bytes
+    /// outstanding after it.
+    fn run(
+        isolate: &mut v8::Isolate,
+        memory: &ExternalMemory,
+        sources: &[&str],
+    ) -> Vec<(bool, usize)> {
+        v8::scope!(let hs, isolate);
+        let context = v8::Context::new(hs, Default::default());
+        let cs = &mut v8::ContextScope::new(hs, context);
+        sources
+            .iter()
+            .map(|source| {
+                let tc = std::pin::pin!(v8::TryCatch::new(cs));
+                let tc = &mut tc.init();
+                let code = v8::String::new(tc, source).unwrap();
+                let completed = v8::Script::compile(tc, code, None)
+                    .is_some_and(|script| script.run(tc).is_some());
+                (completed, memory.outstanding.load(Ordering::Relaxed))
+            })
+            .collect()
+    }
+
+    /// Buffers are counted while they live and released with the isolate, and
+    /// nothing outlives the isolate that holds the allocator.
+    #[test]
+    fn accounting_follows_the_isolate() {
+        Engine::init();
+        let memory = Arc::new(ExternalMemory {
+            outstanding: AtomicUsize::new(0),
+            cap: CAP,
+            recheck_pending: AtomicBool::new(false),
+            owner: OnceLock::new(),
+        });
+        let params = v8::CreateParams::default().array_buffer_allocator(memory.clone().allocator());
+        let mut isolate = v8::Isolate::new(params);
+        // Over the cap in one allocation: refused, and counted as nothing.
+        let over = format!("new Uint8Array({})", CAP + 1);
+        let results = run(
+            &mut isolate,
+            &memory,
+            &[
+                "globalThis.keep = [new Uint8Array(1 << 20), new ArrayBuffer(3 << 20)]; 1",
+                &over,
+            ],
+        );
+        assert_eq!(results, [(true, 4 << 20), (false, 4 << 20)]);
+        drop(isolate);
+        assert_eq!(memory.outstanding.load(Ordering::Relaxed), 0);
+        assert_eq!(Arc::strong_count(&memory), 1);
+    }
+}
