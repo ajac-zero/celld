@@ -2290,12 +2290,12 @@ impl WorkerIsolate {
         if !state.excessively_exceeded.load(Ordering::Relaxed) {
             return;
         }
-        if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
+        if memory_share(locker, &state) >= HEAP_RECOVERY_SHARE {
             if !state.due_for_gc_nudge() {
                 return;
             }
             locker.low_memory_notification();
-            if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
+            if memory_share(locker, &state) >= HEAP_RECOVERY_SHARE {
                 return;
             }
         }
@@ -2375,6 +2375,8 @@ struct HeapLimitState {
     /// Recovery measures against this one because `near_heap_limit` raises
     /// the current one.
     limit: usize,
+    /// Bytes outstanding in this isolate's ArrayBuffer allocator.
+    external: Arc<ExternalMemory>,
     /// How `near_heap_limit` unwinds a loop that never yields to JS-side
     /// checks of `excessively_exceeded`.
     isolate: v8::IsolateHandle,
@@ -2861,18 +2863,7 @@ extern "C" fn near_heap_limit(
     // SAFETY: `data` points into the Arc stored in the isolate slot. Worker::drop
     // removes this callback before the isolate (and its slots) are destroyed.
     let state = unsafe { &*(data as *const HeapLimitState) };
-    state.excessively_exceeded.store(true, Ordering::Relaxed);
-    // A synchronous loop never reaches a JS-side check of the flag, so
-    // unwind it here with the error Cloudflare reports. The reserve below
-    // keeps V8 from aborting the process while the termination propagates.
-    if let Ok(mut termination) = state.runtime_state.termination.try_lock() {
-        termination.get_or_insert_with(|| ExecutionTermination {
-            error: "Worker exceeded memory limit".to_string(),
-            actor_scope: None,
-            context_id: None,
-        });
-    }
-    state.isolate.terminate_execution();
+    condemn_for_memory(state);
     // V8 fatally aborts the process if a near-limit callback does not extend
     // the limit. This reserve lets JS observe condemnation and unwind.
     //
@@ -2886,6 +2877,173 @@ extern "C" fn near_heap_limit(
     current_heap_limit
         .saturating_add(V8_HEAP_EMERGENCY_BYTES)
         .max(state.limit.saturating_mul(2))
+}
+
+/// Condemn the isolate and unwind whatever it is running.
+///
+/// A synchronous loop never reaches a JS-side check of the flag, so it is
+/// unwound here with the error Cloudflare reports.
+fn condemn_for_memory(state: &HeapLimitState) {
+    state.excessively_exceeded.store(true, Ordering::Relaxed);
+    if let Ok(mut termination) = state.runtime_state.termination.try_lock() {
+        termination.get_or_insert_with(|| ExecutionTermination {
+            error: "Worker exceeded memory limit".to_string(),
+            actor_scope: None,
+            context_id: None,
+        });
+    }
+    state.isolate.terminate_execution();
+}
+
+/// The ArrayBuffer allocator of one isolate, counting the bytes it has handed
+/// out and not yet taken back.
+///
+/// Typed arrays and ArrayBuffers keep their bytes outside the V8 heap, so
+/// `near_heap_limit` never sees them: 1000 MB of filled `Uint8Array`s passed a
+/// 64 MB heap limit. `cap` is the heap limit, which with the heap itself
+/// bounds an isolate at about twice the configured limit.
+///
+/// Passing `cap` does not condemn the isolate, because the count includes
+/// garbage: dead buffers are freed only by a collection, and V8 collects them
+/// later than `cap` can be passed (a loop that allocates and drops 16 MB at a
+/// time reaches about twice a 64 MB cap in between). So crossing `cap` asks the
+/// isolate's own thread, by interrupt, to collect and then re-read the count;
+/// only memory that survives the collection condemns the isolate, through the
+/// same path as the heap limit. An allocation that is larger than `cap`, or
+/// that takes the count past `HARD_FACTOR` times it, is refused outright and
+/// condemns at once; V8 throws a `RangeError` for it.
+///
+/// Only buffers V8 allocates through its allocator are counted: `new
+/// ArrayBuffer(n)`, typed array constructors, `Buffer.alloc`. Backing stores
+/// the host builds from a Rust `Vec` (response and request bodies) are not.
+struct ExternalMemory {
+    outstanding: AtomicUsize,
+    cap: usize,
+    /// An interrupt that will recheck `outstanding` is already on its way.
+    recheck_pending: AtomicBool,
+    /// Set once the isolate's `HeapLimitState` exists; weak because that state
+    /// holds this one.
+    owner: OnceLock<Weak<HeapLimitState>>,
+}
+
+/// Outstanding bytes, as a multiple of `ExternalMemory::cap`, past which an
+/// allocation is refused without waiting for a collection.
+const EXTERNAL_MEMORY_HARD_FACTOR: usize = 4;
+
+impl ExternalMemory {
+    /// Reserve `len` bytes, or condemn the isolate and refuse.
+    fn reserve(&self, len: usize) -> bool {
+        let total = self
+            .outstanding
+            .fetch_add(len, Ordering::Relaxed)
+            .saturating_add(len);
+        if len > self.cap || total > self.cap.saturating_mul(EXTERNAL_MEMORY_HARD_FACTOR) {
+            self.outstanding.fetch_sub(len, Ordering::Relaxed);
+            if let Some(state) = self.owner.get().and_then(Weak::upgrade) {
+                condemn_for_memory(&state);
+            }
+            return false;
+        }
+        if total > self.cap && !self.recheck_pending.swap(true, Ordering::AcqRel) {
+            let requested = self
+                .owner
+                .get()
+                .and_then(Weak::upgrade)
+                .is_some_and(|state| {
+                    // SAFETY: the allocator holds the `ExternalMemory` for as long as
+                    // the isolate lives, and so for as long as it can deliver the
+                    // interrupt.
+                    state.isolate.request_interrupt(
+                        recheck_external_memory,
+                        self as *const ExternalMemory as *mut std::ffi::c_void,
+                    )
+                });
+            if !requested {
+                self.recheck_pending.store(false, Ordering::Release);
+            }
+        }
+        true
+    }
+
+    fn allocator(self: Arc<Self>) -> v8::UniqueRef<v8::Allocator> {
+        unsafe extern "C" fn allocate(
+            memory: &ExternalMemory,
+            len: usize,
+        ) -> *mut std::ffi::c_void {
+            if !memory.reserve(len) {
+                return std::ptr::null_mut();
+            }
+            // SAFETY: plain C allocation; a null result is handed to V8 as is.
+            let data = unsafe { libc::calloc(len.max(1), 1) };
+            if data.is_null() {
+                memory.outstanding.fetch_sub(len, Ordering::Relaxed);
+            }
+            data
+        }
+        unsafe extern "C" fn allocate_uninitialized(
+            memory: &ExternalMemory,
+            len: usize,
+        ) -> *mut std::ffi::c_void {
+            if !memory.reserve(len) {
+                return std::ptr::null_mut();
+            }
+            // SAFETY: as above.
+            let data = unsafe { libc::malloc(len.max(1)) };
+            if data.is_null() {
+                memory.outstanding.fetch_sub(len, Ordering::Relaxed);
+            }
+            data
+        }
+        unsafe extern "C" fn free(
+            memory: &ExternalMemory,
+            data: *mut std::ffi::c_void,
+            len: usize,
+        ) {
+            memory.outstanding.fetch_sub(len, Ordering::Relaxed);
+            // SAFETY: V8 returns only what `allocate*` produced.
+            unsafe { libc::free(data) };
+        }
+        unsafe extern "C" fn drop_handle(memory: *const ExternalMemory) {
+            // SAFETY: the handle is the `Arc::into_raw` below, dropped once.
+            drop(unsafe { Arc::from_raw(memory) });
+        }
+        static VTABLE: v8::RustAllocatorVtable<ExternalMemory> = v8::RustAllocatorVtable {
+            allocate,
+            allocate_uninitialized,
+            free,
+            drop: drop_handle,
+        };
+        // SAFETY: the handle stays valid until V8 drops the allocator, and the
+        // vtable functions match `ExternalMemory`.
+        unsafe { v8::new_rust_allocator(Arc::into_raw(self), &VTABLE) }
+    }
+}
+
+/// Runs on the isolate's thread, between two steps of its JavaScript: collect,
+/// then condemn the isolate if buffers still hold more than `cap`.
+unsafe extern "C" fn recheck_external_memory(
+    mut isolate: v8::UnsafeRawIsolatePtr,
+    data: *mut std::ffi::c_void,
+) {
+    // SAFETY: `data` is the `ExternalMemory` that requested this interrupt; see
+    // `ExternalMemory::reserve`. The isolate pointer is the one interrupted.
+    let memory = unsafe { &*(data as *const ExternalMemory) };
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate) };
+    isolate.low_memory_notification();
+    memory.recheck_pending.store(false, Ordering::Release);
+    if memory.outstanding.load(Ordering::Relaxed) > memory.cap {
+        if let Some(state) = memory.owner.get().and_then(Weak::upgrade) {
+            condemn_for_memory(&state);
+        }
+    }
+}
+
+/// Live memory, as a share of `limit`: the larger of the heap's share and the
+/// share of the external cap that outstanding buffers hold.
+fn memory_share(isolate: &mut v8::Isolate, state: &HeapLimitState) -> f64 {
+    let external = state.external.outstanding.load(Ordering::Relaxed) as f64
+        / state.external.cap.max(1) as f64;
+    heap_share(isolate, state.limit).max(external)
 }
 
 /// Live heap use, as a share of `limit`.
@@ -5825,7 +5983,16 @@ impl Worker {
         let do_classes = config.do_classes.as_slice();
         let node = config.node.as_str();
         let compat = config.compat;
-        let params = v8::CreateParams::default().heap_limits(0, v8_heap_limit_bytes());
+        let heap_limit = v8_heap_limit_bytes();
+        let external = Arc::new(ExternalMemory {
+            outstanding: AtomicUsize::new(0),
+            cap: heap_limit,
+            recheck_pending: AtomicBool::new(false),
+            owner: OnceLock::new(),
+        });
+        let params = v8::CreateParams::default()
+            .heap_limits(0, heap_limit)
+            .array_buffer_allocator(external.clone().allocator());
         let mut isolate = v8::Isolate::new(params);
         // Dynamic `import()` of builtin specifiers; per-import()-call only.
         isolate.set_host_import_module_dynamically_callback(host_import_module_dynamically);
@@ -5841,12 +6008,14 @@ impl Worker {
         let heap_limit_state = Arc::new(HeapLimitState {
             excessively_exceeded: AtomicBool::new(false),
             limit: original_heap_limit,
+            external: external.clone(),
             isolate: isolate.thread_safe_handle(),
             runtime_state: runtime_state.clone(),
             last_gc_nudge: Mutex::new(None),
             #[cfg(celld_internal_tests)]
             forced_admission_refusal: AtomicBool::new(false),
         });
+        let _ = external.owner.set(Arc::downgrade(&heap_limit_state));
         let loader_owner = LoaderOwner::fresh(script_name, config.generation);
         let heap_limit_state_ptr =
             Arc::as_ptr(&heap_limit_state) as *mut HeapLimitState as *mut std::ffi::c_void;
@@ -6113,7 +6282,8 @@ impl Worker {
                 //   state is a raw pointer into the `HeapLimitState` above;
                 // - `host_import_module_dynamically`, a bare fn pointer that
                 //   captures nothing;
-                // - a default `CreateParams` allocator, owned by V8.
+                // - the `ExternalMemory` ArrayBuffer allocator, owned by V8
+                //   and made of atomics and a weak `HeapLimitState`.
                 //
                 // Nothing else is attached, and the assertion fails the build
                 // if a slot type ever stops being thread-safe.

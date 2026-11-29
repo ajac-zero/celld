@@ -33,14 +33,21 @@ const WRANGLER: &str = r#"{
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell"] }]
 }"#;
 
-/// `alloc` retains about `?mb=N` MB of ordinary JS objects in one synchronous
-/// loop; without `mb` the loop never ends. Each chunk is about 2 MiB.
+/// `alloc` retains about `?mb=N` MB in one synchronous loop; without `mb` the
+/// loop never ends. Each chunk is about 2 MiB, ordinary JS objects by default
+/// and a filled `Uint8Array` with `?typed=1`, whose bytes live outside the V8
+/// heap. With `?discard=1` the chunks are dropped, so only garbage builds up.
 const ALLOC: &str = r#"
 function alloc(url) {
   const mb = url.searchParams.get("mb");
+  const typed = url.searchParams.get("typed") !== null;
+  const discard = url.searchParams.get("discard") !== null;
   const keep = [];
   for (let i = 0; mb === null || i < Number(mb) / 2; i++) {
-    keep.push(Array.from({ length: 1 << 16 }, (_, j) => ({ j })));
+    const chunk = typed
+      ? new Uint8Array(1 << 21).fill(i)
+      : Array.from({ length: 1 << 16 }, (_, j) => ({ j }));
+    if (!discard) keep.push(chunk);
   }
   return new Response("allocated " + keep.length);
 }
@@ -215,6 +222,10 @@ fn assert_stopped_at_limit(path: &str) {
         status.is_some_and(|status| status >= 500) && !text.contains("allocated"),
         "{path} finished the allocation instead of failing:\n{text}"
     );
+    assert!(
+        text.contains("Worker exceeded memory limit"),
+        "{path} failed with another error:\n{text}"
+    );
     // V8 stops at about twice the limit, then the isolate unwinds.
     assert!(
         node.peak_kib < 600 * 1024,
@@ -242,6 +253,45 @@ fn unbounded_loop_fails_in_a_cell() {
 #[test]
 fn unbounded_loop_fails_in_a_loaded_worker() {
     assert_stopped_at_limit("/loader");
+}
+
+// Typed arrays keep their bytes outside the V8 heap, so the heap limit alone
+// let 1000 MB of them through at about 836 MiB resident.
+#[test]
+fn bounded_typed_array_loop_over_the_limit_fails_in_a_cell() {
+    assert_stopped_at_limit("/cell?typed=1&mb=1000");
+}
+
+#[test]
+fn bounded_typed_array_loop_over_the_limit_fails_in_a_loaded_worker() {
+    assert_stopped_at_limit("/loader?typed=1&mb=1000");
+}
+
+#[test]
+fn unbounded_typed_array_loop_fails_in_a_cell() {
+    assert_stopped_at_limit("/cell?typed=1");
+}
+
+#[test]
+fn unbounded_typed_array_loop_fails_in_a_loaded_worker() {
+    assert_stopped_at_limit("/loader?typed=1");
+}
+
+#[test]
+fn typed_arrays_under_the_limit_still_succeed() {
+    let dir = project();
+    let mut node = Node::start(dir.path());
+    // 8 MB retained, and 1000 MB allocated but dropped as it goes.
+    for path in [
+        "/cell?typed=1&mb=8",
+        "/loader?typed=1&mb=8",
+        "/cell?typed=1&mb=1000&discard=1",
+        "/loader?typed=1&mb=1000&discard=1",
+    ] {
+        let (status, text) = node.get(path, REQUEST_DEADLINE);
+        assert_eq!(status, Some(200), "{path}:\n{text}");
+        assert!(text.contains("allocated"), "{path}:\n{text}");
+    }
 }
 
 #[test]
